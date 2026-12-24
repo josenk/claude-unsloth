@@ -1,0 +1,125 @@
+#!/bin/bash
+# Launch Claude Code directly against a self-hosted Unsloth Studio server.
+#
+# Unlike `unsloth start claude`, this does NOT pin availableModels to one
+# model, so /model inside claude offers a curated list and switching
+# mid-session works -- the server lazily serves per-request model ids.
+#
+# On every launch you are asked to confirm or change the default model; it is
+# written exclusively to the claude-unsloth settings file's "model" key --
+# regular claude's own ~/.claude/settings.json (cloud defaults) is never read
+# or written by anything here. The /model menu offered inside claude is then
+# limited to models with a context window at least as large as the default's,
+# so mid-session switching can never overflow the window claude sized
+# compaction for.
+#
+# Environment:
+#   UNSLOTH_STUDIO_URL   base URL of the server (default: http://localhost:8888)
+#   UNSLOTH_API_KEY      the server's API key (sk-...)
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+SETTINGS_FILE="${CLAUDE_UNSLOTH_SETTINGS:-$HOME/.claude/settings-unsloth.json}"
+
+case "$1" in
+    --help|-h)
+        cat <<'HELP'
+Usage: claude-unsloth [option]
+
+Launches Claude Code against a self-hosted Unsloth Studio server. On launch,
+a menu lets you confirm or change the default model; /model inside claude
+then offers the default plus only models with a context window at least as
+large, so switching mid-session is always compaction-safe.
+
+All settings and defaults live exclusively in ~/.claude/settings-unsloth.json;
+regular claude's own ~/.claude/settings.json (cloud config) is never read or
+written by this toolchain.
+
+Options:
+  --help               show this help and exit
+  --update-models      update all already-downloaded models: measure each one's
+                       real context window, remove stale cache entries for
+                       models no longer on the server, then refresh settings
+                       (slow: minutes per model)
+  --update-new-models  query the server for models missing from the picker
+                       settings and measure only those; never downloads a
+                       model that is not already present locally
+  -r, --resume [id]    resume a claude session: without an id, claude's own
+                       picker lists recent sessions to choose from; with an id
+                       (or --resume=<id>), resumes that session directly
+                       (claude prints the id when you exit)
+
+Any other option is rejected -- args are whitelisted, not passed through.
+
+Environment:
+  UNSLOTH_STUDIO_URL   server base URL (default: http://localhost:8888)
+  UNSLOTH_API_KEY      (required) the server's API key
+  CLAUDE_UNSLOTH_SETTINGS  settings file to use
+                       (default: ~/.claude/settings-unsloth.json)
+HELP
+        exit 0 ;;
+    --update-models)
+        shift
+        exec python3 "$DIR/claude-unsloth-update-models.py" "$@" ;;
+    --update-new-models)
+        shift
+        exec python3 "$DIR/claude-unsloth-update-models.py" --new-only "$@" ;;
+esac
+
+if [ -z "${UNSLOTH_API_KEY:-}" ]; then
+    echo "claude-unsloth: set UNSLOTH_API_KEY first, e.g.:" >&2
+    echo "  export UNSLOTH_API_KEY=\"sk-...\"" >&2
+    exit 1
+fi
+# unsloth's default port for a locally-served studio
+: "${UNSLOTH_STUDIO_URL:=http://localhost:8888}"
+export UNSLOTH_STUDIO_URL UNSLOTH_API_KEY
+
+# Whitelisted claude passthrough: -r/--resume, with an optional [session-id]
+# (--resume=<id>). Without an id, claude's own session picker is shown.
+CLAUDE_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -r|--resume)
+            CLAUDE_ARGS+=("--resume"); shift
+            if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then CLAUDE_ARGS+=("$1"); shift; fi ;;
+        --resume=*)
+            CLAUDE_ARGS+=("$1"); shift ;;
+        *)
+            echo "claude-unsloth: unsupported option '$1' (only -r/--resume passes through; see --help)" >&2
+            exit 1 ;;
+    esac
+done
+
+# First run: make sure the settings file exists so claude always has a valid
+# --settings target. The scripts below then fill it in from the server (the
+# generic skeleton is regenerated on every launch and is safe to delete).
+if [ ! -f "$SETTINGS_FILE" ]; then
+    mkdir -p "$(dirname "$SETTINGS_FILE")"
+    cat > "$SETTINGS_FILE" <<'EOF'
+{
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": []
+  }
+}
+EOF
+fi
+
+# Default-model menu (every launch; ENTER keeps the current default).
+python3 "$DIR/claude-unsloth-set-default.py" || true
+
+# Refresh the /model labels + compaction sizing from the server. Quick, and
+# never blocks the launch if the server is unreachable.
+python3 "$DIR/claude-unsloth-picker.py" "$SETTINGS_FILE" || true
+
+# Point claude at the server...
+export ANTHROPIC_BASE_URL="$UNSLOTH_STUDIO_URL"
+export ANTHROPIC_AUTH_TOKEN="$UNSLOTH_API_KEY"
+
+# ...and keep cloud credentials/settings out of the local session.
+unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_UNIX_SOCKET \
+      CLAUDE_CODE_USE_FOUNDRY ANTHROPIC_FOUNDRY_BASE_URL ANTHROPIC_FOUNDRY_RESOURCE \
+      CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_ANTHROPIC_AWS \
+      CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE
+
+exec claude --settings "$SETTINGS_FILE" --bare --exclude-dynamic-system-prompt-sections "${CLAUDE_ARGS[@]}"
