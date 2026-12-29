@@ -1,0 +1,31 @@
+# Repository metadata for claude-unsloth.
+#
+# This tool is a set of standalone scripts installed by ./install.sh (which
+# copies them to ~/.local/bin or /usr/local/bin) -- it is not an importable
+# Python package, so no packages/modules are declared below and pip install .
+# only provides the metadata/tooling hooks.
+#
+# Runtime dependencies: none beyond the Python 3 standard library. The Claude
+# Code CLI (`claude`) and a running Unsloth Studio server must be reachable
+# separately; they are not managed here.
+
+[project]
+name = "claude-unsloth"
+version = "0.1.0"
+description = "Run Claude Code against a self-hosted Unsloth Studio server with measured per-variant context windows and a compaction-safe /model menu"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/your-name/claude-unsloth"  # TODO: set the real URL
+
+# Add [tool.ruff], [tool.pytest.ini_options], etc. here as tooling is adopted;
+# they pick up this file automatically once present.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = []  # nothing importable: install via ./install.sh instead of pip

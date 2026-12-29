@@ -75,7 +75,9 @@ unsloth's own, `http://localhost:8888`):
 export UNSLOTH_STUDIO_URL="https://your-server.example.com:8909"
 ```
 
-Requires `claude` (the Claude Code CLI) and `python3` on the PATH.
+Requires `claude` (the Claude Code CLI) and `python3` on the PATH. No pip
+dependencies -- everything runs on the Python 3 standard library (see
+`pyproject.toml` for the package metadata).
 
 ## Usage
 
@@ -96,15 +98,24 @@ Run `--update-models` after adding new models or quant variants: it checks
 Unsloth's local GGUF inventory first, then loads only fully downloaded model
 variants in isolation (models sharing VRAM report a shrunken window) and caches
 their real context length. It never starts a download for a variant that is not
-already present locally. After the sweep it removes cache entries for models no
-longer offered by the server and regenerates the picker settings from the current
-server listing (still subject to the safe-menu context filter). Each load takes
-a few minutes.
+already present locally. After the sweep it removes cache entries whose files are
+confirmed gone from disk and regenerates the picker settings from the current
+server listing plus the local GGUF inventory (still subject to the safe-menu
+context filter). Each load can take a few minutes.
 
 Use `--update-new-models` to measure only server models that are missing from
 the generated picker settings and have no live or cached context window. This
 mode also loads only already-downloaded variants, but it leaves stale cache
 entries in place; use the full `--update-models` sweep for cleanup.
+
+Model discovery does not rely on `/v1/models` alone: recent studio versions
+publish just one row per repo (the default or loaded quant) and hide other quants
+that are fully downloaded and perfectly loadable. The picker therefore also asks
+each listed repo's *offline* GGUF inventory (`/api/models/gguf-variants`) for the
+quants actually on disk and appends a menu entry for every one the server listing
+omits -- so a quant never disappears from `/model` or the cache just because the
+server stopped advertising it. The inventory query is offline by design: discovery
+can never trigger or wait for a download.
 
 Example model menu, as shown by the launch-time default picker and (filtered
 to the safe range) inside Claude Code's `/model`:
@@ -123,9 +134,10 @@ to the safe range) inside Claude Code's `/model`:
 | --- | --- |
 | `claude-unsloth` | launcher: env plumbing, `-r/--resume` whitelist, runs the menu + refresh, execs `claude` |
 | `claude-unsloth-set-default.py` | launch-time default-model menu; writes the `"model"` key in the settings file |
-| `claude-unsloth-picker.py` | refreshes the `modelPicker` menu (labels, context sizes) and compaction env in the settings file |
-| `claude-unsloth-update-models.py` | update sweep(s): measure downloaded models, prune stale cache entries in full mode, and refresh picker settings |
+| `claude-unsloth-picker.py` | model discovery (server listing + local GGUF inventory), refreshes the `modelPicker` menu (labels, context sizes) and compaction env in the settings file |
+| `claude-unsloth-update-models.py` | update sweep(s): measure downloaded models, prune cache entries confirmed gone from disk in full mode, and refresh picker settings |
 | `install.sh` | installs everything to `~/.local/bin` (or `/usr/local/bin` as root) |
+| `pyproject.toml` | project metadata for tooling; declares the stdlib-only requirement. The tools install via `install.sh`, not pip |
 
 State lives in `~/.claude/`:
 
@@ -164,11 +176,17 @@ State lives in `~/.claude/`:
   repo's default variant and are dropped from menus when the variants are
   listed. Their `quant` field is still used for loading, so they cannot pull in
   a different repository default by mistake.
+- Downloaded variants hidden from `/v1/models` (some studio versions list only
+  one row per repo) are discovered through the local GGUF inventory and kept in
+  menus and caches; if that inventory cannot be reached, discovery falls back to
+  the bare server listing rather than failing a launch.
 - The `/model` menu excludes models whose window is unknown (never loaded,
   not cached); either update option can make them available.
 - Both update modes load only variants already present in Unsloth's local GGUF
   cache; anything missing or partial is skipped rather than downloaded.
-- `--update-models` prunes cache keys that no longer match the server and
-  refreshes the picker settings; `--update-new-models` does not prune them.
+- `--update-models` prunes a cache key only when absence is *confirmed* -- the
+  quant is gone from disk per the GGUF inventory (or its repo no longer exists)
+  -- and refreshes the picker settings; an unreachable server never destroys
+  measurements. `--update-new-models` does not prune at all.
 - Arguments to the launcher are whitelisted on purpose -- only `-r/--resume`
   passes through to `claude`.

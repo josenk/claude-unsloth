@@ -8,18 +8,19 @@ and unsloth unloads on inactivity -- so a cold server reports nothing. The
 picker falls back to the cache; this sweep fills the cache.
 
 By default (launcher ``--update-models``, with no arguments when run directly)
-every current chat model variant is measured. Cache entries for models that are
-no longer offered by the server are then removed, and the picker settings file
-is regenerated so it matches the current server listing. The launcher's
-separate ``--update-new-models`` option passes ``--new-only`` to measure only
-server models that are missing from the picker settings and have no known
-context window; it does not prune old cache entries.
+every current chat model variant is measured -- including variants fully on
+disk that the server's listing hides (the picker synthesizes those from the
+local GGUF inventory). Cache entries for variants confirmed NOT to be on disk
+anymore are then removed, and the picker settings file is regenerated. The
+launcher's separate ``--update-new-models`` option passes ``--new-only`` to
+measure only server models that are missing from the picker settings and have
+no known context window; it does not prune old cache entries.
 
-Slow by design: each model must be fully loaded (minutes each), and the loads
-are sequential because they contend for the same VRAM. Whatever is loaded when
-the sweep starts is unloaded first, so every model is measured in isolation --
-a model sharing VRAM with another reports a shrunken window. The last model
-loaded stays resident until the server's idle timer unloads it.
+Can be slow: each model must be fully loaded, and the loads are sequential 
+because they contend for the same VRAM. Whatever is loaded when the sweep
+starts is unloaded first, so every model is measured in isolation -- a model
+sharing VRAM with another reports a shrunken window. The last model loaded
+stays resident until the server's idle timer unloads it.
 
 The server can list variants that are not present on disk. This script checks
 Unsloth's cached-GGUF inventory and skips those variants instead of letting a
@@ -35,7 +36,6 @@ import os
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,7 +46,6 @@ spec.loader.exec_module(picker)
 
 URL, KEY = picker.URL, picker.KEY
 LOAD_TIMEOUT = 3600  # seconds; same as unsloth's own CLI
-VARIANT_TIMEOUT = 60  # the local GGUF inventory can take a moment to assemble
 
 
 def api(path, payload=None, timeout=30):
@@ -74,34 +73,53 @@ def model_variant(option):
 def cached_variants(repo):
     """Return {lowercase quant: fully downloaded} from the local GGUF cache.
 
-    The query is offline on purpose: this inventory decides whether a load may
-    proceed, so it must not trigger or depend on a new download itself."""
-    query = urllib.parse.urlencode({
-        "repo_id": repo,
-        "prefer_local_cache": True,
-        "offline": True,
-    })
-    data = api(f"/api/models/gguf-variants?{query}", timeout=VARIANT_TIMEOUT)
-    states = {}
-    variants = data.get("variants", []) if isinstance(data, dict) else []
-    for variant in variants:
-        name = str(variant.get("quant") or "").strip()
-        if not name:
-            continue
-        # A partial download may still fetch more data when loaded, so it does
-        # not count as "already downloaded".
-        available = bool(variant.get("downloaded")) and not variant.get("partial")
-        key = name.lower()
-        states[key] = available if key not in states else (states[key] and available)
-    return states
+    Thin adapter over picker.local_variant_states (the same offline inventory
+    the picker synthesizes hidden variants from)."""
+    states = picker.local_variant_states(repo)
+    if states is None:
+        return None
+    return {quant: ready for quant, (_, ready) in states.items()}
 
 
 def prune_cache(cache, options):
-    """Drop cache keys that no current server option maps to."""
+    """Drop cache keys no longer backed by a loadable model.
+
+    A key survives when the current listing offers it -- ``options`` already
+    includes locally synthesized variants (fetch_options), so quants the server
+    hides from /v1/models are kept -- or, for a repo absent from the listing
+    entirely, when the offline GGUF inventory still reports that quant fully on
+    disk. Absence must be CONFIRMED to prune: an unchecked inventory keeps the
+    entry (a lost context measurement costs time to re-measure), and only a
+    repo the server no longer knows at all is treated as gone."""
     wanted = {picker.canonical_id(o) for o in options}
-    cleaned = {key: value for key, value in cache.items() if key in wanted}
-    removed = sorted(key for key in cache if key not in wanted)
-    return cleaned, removed
+    repos = {o["model"].split(":", 1)[0] for o in options}
+    kept, removed = {}, []
+    inventory = {}
+    for key, value in cache.items():
+        if key in wanted:
+            kept[key] = value
+            continue
+        repo, _, variant = key.partition(":")
+        keep = False  # assume stale unless something proves the model is still local
+        if not (repo in repos or not variant):
+            # Repo absent from the listing entirely: ask the disk. An unknown
+            # repo stays stale; only a transport failure keeps the entry, so a
+            # server hiccup never destroys measurements.
+            try:
+                if repo not in inventory:
+                    inventory[repo] = picker.local_variant_states(repo)
+                states = inventory[repo] or {}
+                keep = bool(states.get(variant.lower(), ("", False))[1])
+            except urllib.error.HTTPError as e:  # server reachable, repo unknown/removed
+                if e.code != 404:
+                    keep = True
+            except (urllib.error.URLError, OSError):
+                keep = True  # cannot check the disk; keep rather than lose a measurement
+        if keep:
+            kept[key] = value
+        else:
+            removed.append(key)
+    return kept, sorted(removed)
 
 
 def main():

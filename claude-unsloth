@@ -38,8 +38,8 @@ Options:
   --help               show this help and exit
   --update-models      update all already-downloaded models: measure each one's
                        real context window, remove stale cache entries for
-                       models no longer on the server, then refresh settings
-                       (slow: minutes per model)
+                       variants no longer present locally, then refresh
+                       settings. Slow if you have many models downloaded.
   --update-new-models  query the server for models missing from the picker
                        settings and measure only those; never downloads a
                        model that is not already present locally

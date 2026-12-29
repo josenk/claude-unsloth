@@ -12,6 +12,12 @@ model id.
 Cloud settings (~/.claude/settings.json) are never read or written: regular
 claude keeps them to itself, and this toolchain is strictly per-server.
 
+The server's /v1/models may not list every downloaded variant -- recent
+studios publish one row per repo (default or loaded quant) and hide other
+quants that are on disk and loadable -- so fetch_options also consults the
+server's offline GGUF inventory and appends an entry for each fully
+downloaded variant the listing omits.
+
 The server only reports context_length for LOADED models (unloaded ones
 report null, and unsloth unloads after inactivity), so every value seen is
 remembered in a cache file (~/.claude/claude-unsloth-cache.json) and reused
@@ -35,11 +41,16 @@ the launch: on any error the settings file is left untouched.
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 
 URL = os.environ.get("UNSLOTH_STUDIO_URL", "http://localhost:8888").rstrip("/")
 KEY = os.environ.get("UNSLOTH_API_KEY", "")
 CACHE = os.path.expanduser("~/.claude/claude-unsloth-cache.json")
+
+# Offline GGUF inventory queries normally answer in well under a second; the
+# generous timeout covers a cold inventory assembly without stalling launches.
+VARIANT_TIMEOUT = 20
 
 # The claude-unsloth settings file, exclusively -- regular claude's own
 # ~/.claude/settings.json is never consulted. Resolution order: explicit
@@ -99,9 +110,76 @@ def resolve_context(model, options, cache):
     return None
 
 
+def local_variant_states(repo):
+    """Per-quant download state for one repo, from the server's local GGUF
+    inventory. Returns {lowercase quant: (spelling, ready)} where ``ready``
+    means every file of that quant is fully on disk -- a partial download may
+    fetch more data when loaded, so it does not count as "already downloaded"
+    -- or None if the inventory could not be checked.
+
+    The query is offline on purpose: this listing decides whether a load may
+    proceed and what the menu offers, so it must never trigger (or wait for) a
+    download itself."""
+    query = urllib.parse.urlencode({
+        "repo_id": repo,
+        "prefer_local_cache": True,
+        "offline": True,
+    })
+    req = urllib.request.Request(f"{URL}/api/models/gguf-variants?{query}",
+                                 headers={"Authorization": f"Bearer {KEY}"})
+    with urllib.request.urlopen(req, timeout=VARIANT_TIMEOUT) as resp:
+        data = json.load(resp)
+    states = {}
+    variants = data.get("variants", []) if isinstance(data, dict) else []
+    for variant in variants:
+        name = str(variant.get("quant") or "").strip()
+        if not name:
+            continue
+        available = bool(variant.get("downloaded")) and not variant.get("partial")
+        key = name.lower()
+        states[key] = (name, available) if key not in states else (states[key][0], states[key][1] and available)
+    return states
+
+
+def with_local_variants(options):
+    """Append entries for downloaded variants the server's listing hides.
+
+    Studio publishes at least one row per repo -- its default or loaded quant,
+    spelled either as "repo" (variant in a "quant" field) or "repo:QUANT" --
+    but may omit other quants that are fully on disk and perfectly loadable
+    from /v1/models. Such variants would vanish from the menu, get pruned from
+    the cache, and never be re-measurable; the GGUF inventory is the source of
+    truth for what exists locally. Best-effort: a repo whose inventory cannot
+    be checked simply contributes nothing extra."""
+    listed = {o["model"] for o in options}
+    repos = []
+    for o in options:
+        repo = o["model"].split(":", 1)[0]
+        if repo not in repos:
+            repos.append(repo)
+    extras = []
+    for repo in repos:
+        try:
+            states = local_variant_states(repo) or {}
+        except Exception:  # offline listing unavailable: keep the bare server list
+            continue
+        for _, (name, ready) in sorted(states.items()):
+            mid = f"{repo}:{name}"
+            if ready and mid not in listed:
+                extras.append({
+                    "model": mid,
+                    "quant": name,
+                    "label": short_name(mid),
+                    "description": "",
+                    "context_length": None,
+                })
+    return options + extras
+
+
 def fetch_options():
     """Chat-model entries from the server: id, quant, label, description,
-    context_length (None when the model is not loaded)."""
+    context_length (None when the model is not loaded) -- plus one entry per
+    downloaded variant the listing hides but the local GGUF inventory has."""
     req = urllib.request.Request(f"{URL}/v1/models", headers={"Authorization": f"Bearer {KEY}"})
     with urllib.request.urlopen(req, timeout=5) as resp:
         data = json.load(resp)["data"]
@@ -127,7 +205,7 @@ def fetch_options():
             "description": " · ".join(desc_bits),
             "context_length": m.get("context_length"),
         })
-    return options
+    return with_local_variants(options)
 
 
 def save_cache(cache):
